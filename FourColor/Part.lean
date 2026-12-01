@@ -250,15 +250,28 @@ end PartRel
 
 namespace PRange
 
-/-- Set comparison of two ranges. -/
-def cmp (r r' : PRange) : PartRel :=
+/-- Compare the endpoints of two ranges. -/
+private def compareBounds (r r' : PRange) : PartRel :=
   if r.hi < r'.lo ∨ r'.hi < r.lo then .disjoint
   else if r'.lo ≤ r.lo ∧ r.hi ≤ r'.hi then .subset
   else .straddle
 
-/-- Intersection of two ranges; the result is meaningful when the ranges are
-not disjoint. -/
-def meet (r r' : PRange) : PRange := ofBounds (max r.lo r'.lo) (min r.hi r'.hi)
+/-- Set comparison. A free range in a discharge rule accepts any input range. -/
+def cmp (r : PRange) : PRange → PartRel
+  | .pr59 => .subset
+  | r' => compareBounds r r'
+
+private theorem cmp_eq_compareBounds (r r' : PRange) : r.cmp r' = compareBounds r r' := by
+  cases r' <;> first | rfl | cases r <;> rfl
+
+/-- Intersection of two ranges. A free range in a discharge rule keeps the input range. -/
+def meet (r : PRange) : PRange → PRange
+  | .pr59 => r
+  | r' => ofBounds (max r.lo r'.lo) (min r.hi r'.hi)
+
+private theorem meet_eq_ofBounds (r r' : PRange) :
+    r.meet r' = ofBounds (max r.lo r'.lo) (min r.hi r'.hi) := by
+  cases r' <;> first | rfl | cases r <;> rfl
 
 /-- An arity in a range contained in another one is in that one. -/
 theorem mem_of_cmp_eq_subset {r r' : PRange} {n : ℕ} (h : r.cmp r' = .subset)
@@ -266,7 +279,7 @@ theorem mem_of_cmp_eq_subset {r r' : PRange} {n : ℕ} (h : r.cmp r' = .subset)
   have h1 := hi_le_nine r
   have h2 := hi_le_nine r'
   simp only [Mem] at hn ⊢
-  simp only [cmp] at h
+  simp only [cmp_eq_compareBounds, compareBounds] at h
   split_ifs at h with hd hs
   omega
 
@@ -278,7 +291,7 @@ theorem not_mem_of_cmp_eq_disjoint {r r' : PRange} {n : ℕ} (h : r.cmp r' = .di
   have h3 := lo_le_hi r
   have h4 := lo_le_hi r'
   simp only [Mem] at hn ⊢
-  simp only [cmp] at h
+  simp only [cmp_eq_compareBounds, compareBounds] at h
   split_ifs at h with hd hs
   omega
 
@@ -296,7 +309,7 @@ theorem mem_meet_iff {r r' : PRange} (h : max r.lo r'.lo ≤ min r.hi r'.hi) (n 
   have h2 := hi_le_nine r'
   have h5 := five_le_lo r
   have h6 := five_le_lo r'
-  simp only [Mem, meet]
+  simp only [Mem, meet_eq_ofBounds]
   rw [lo_ofBounds (by omega) (by omega) (by omega),
     hi_ofBounds (by omega) (by omega) (by omega)]
   omega
@@ -373,7 +386,7 @@ theorem goodRSplit_iff (k : ℕ) (r : PRange) :
   have h2 := five_le_lo r
   have h3 := lo_le_hi r
   have hA := lo_rangeLo k
-  simp only [GoodRSplit, cmp]
+  simp only [GoodRSplit, cmp_eq_compareBounds, compareBounds]
   rcases lt_or_ge k 5 with hk | hk
   · rw [hi_rangeLo_of_lt hk]
     split_ifs with hd hs <;> simp <;> omega

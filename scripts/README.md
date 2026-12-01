@@ -65,3 +65,35 @@ computations either accept or reject on its merits.
   sources on every run, so a missing, stale or wrong table costs packing
   quality and nothing else — the build is the same build, and says so in a
   warning.
+
+### Measuring proof compilation in heartbeats
+
+From a checkout with Mathlib available and the certificates generated, run
+
+```shell
+scripts/build_pool.py --heartbeats results.tsv
+```
+
+This counts each module reachable from `FourColor` once, including generated
+certificates and newly added lemmas. To reproduce a smaller experiment, use
+one or more roots, for example
+
+```shell
+scripts/build_pool.py --heartbeats presentations.tsv \
+  --root FourColor.Present5 --root FourColor.Present6 --root FourColor.Present11
+```
+
+Each Lean process uses one worker and synchronous elaboration because
+`IO.getNumHeartbeats` is thread-local. Two readings bracket the source after
+its imports and through its last command. The TSV records their difference in
+raw units. Divide the sum by 1,000 for Lean's user-facing heartbeat unit.
+The scope includes elaboration and kernel checking. Import loading, writing
+output files, building Mathlib and generating certificates are outside the
+interval. Heartbeats and elapsed seconds measure different costs.
+
+The measurement rebuilds its entire selected dependency closure in
+`.lake/heartbeat-build/lib/lean`. The normal build's artifacts and fingerprints
+stay available for incremental builds. Each successful module gets a TSV row.
+The tool prints a total only once every selected module succeeds. For an A/B
+comparison use the same measurement script in both checkouts, the same Lean
+toolchain and manifest, and identical roots.

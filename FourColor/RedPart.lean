@@ -89,7 +89,12 @@ namespace Part
 
 /-- Move the first subpart of `p1` to the front of `p2`; this is the right
 shift used to rotate a zipper. -/
-def shift (p1 p2 : Part) : Part := (p1.take 1).cat p2
+def shift : Part → Part → Part
+  | .nil, q => q
+  | .cons s h _, q => .cons s h q
+  | .cons6 h f _, q => .cons6 h f q
+  | .cons7 h f₁ f₂ _, q => .cons7 h f₁ f₂ q
+  | .cons8 h f₁ f₂ f₃ _, q => .cons8 h f₁ f₂ f₃ q
 
 @[simp] theorem shift_nil (p : Part) : shift .nil p = p := rfl
 
@@ -121,19 +126,25 @@ theorem size_shift_of_ne_nil {p : Part} (h : p ≠ .nil) (q : Part) :
     (shift p q).size = q.size + 1 := by
   cases p with
   | nil => exact absurd rfl h
-  | _ => simp [shift, take, cat, size]
+  | _ => rfl
 
 /-- A shifted sector is never empty, unless the shifting sector is. -/
 theorem shift_ne_nil {p : Part} (h : p ≠ .nil) (q : Part) : shift p q ≠ .nil := by
   cases p with
   | nil => exact absurd rfl h
-  | _ => simp [shift, take, cat]
+  | _ => simp [shift]
 
 /-- Dropping one subpart lowers the size by one. -/
 theorem size_drop_one_add {p : Part} (h : p ≠ .nil) : (p.drop 1).size + 1 = p.size := by
   cases p with
   | nil => exact absurd rfl h
   | _ => simp [drop, size]
+
+/-- For a nonempty sector, inspecting its tail suffices to detect a single subpart. -/
+theorem drop_one_eq_nil_iff {p : Part} (h : p ≠ .nil) : p.drop 1 = .nil ↔ p.size = 1 := by
+  have hzero (q : Part) : q = .nil ↔ q.size = 0 := by cases q <;> simp [size]
+  rw [hzero, ← size_drop_one_add h]
+  omega
 
 /-- The spoke of a shifted sector is that of the shifting sector. -/
 theorem spoke_shift {p : Part} (h : p ≠ .nil) (q : Part) : (shift p q).spoke = p.spoke := by
@@ -603,14 +614,14 @@ end Hypermap
 the initial zipper when the left sector runs out. -/
 def zshiftl (p0l p0r : Part) (zi : ZpartLoc) (zp : Zpart) : Zpart :=
   if zp.left = .nil then ⟨zi, p0l.drop 1, Part.shift p0l p0r⟩
-  else if zp.left.size = 1 then ⟨zi, p0l, p0r⟩
+  else if zp.left.drop 1 = .nil then ⟨zi, p0l, p0r⟩
   else ⟨zi, zp.left.drop 1, Part.shift zp.left zp.right⟩
 
 /-- The zipper one subpart to the right, relocated at `zi`; it wraps around to
 the initial zipper when the right sector runs out. -/
 def zshiftr (p0l p0r : Part) (zi : ZpartLoc) (zp : Zpart) : Zpart :=
   if zp.right = .nil then ⟨zi, Part.shift p0r p0l, p0r.drop 1⟩
-  else if zp.right.size = 1 then ⟨zi, p0l, p0r⟩
+  else if zp.right.drop 1 = .nil then ⟨zi, p0l, p0r⟩
   else ⟨zi, Part.shift zp.right zp.left, zp.right.drop 1⟩
 
 @[simp] theorem loc_zshiftl (p0l p0r : Part) (zi : ZpartLoc) (zp : Zpart) :
@@ -844,7 +855,7 @@ theorem zdart_zshiftl (hs : G.Setup ahub p0l p0r x0) (zi : ZpartLoc) (zp : Zpart
     exact G.iterate_face_pred x0 hs.arity_hub (by have := five_le_toNat ahub; omega)
   · congr 1
     change G.face^[p0l.size] x0 = G.facePred (G.face^[zp.left.size] x0)
-    rw [hs.size_p0l, ← hs.arity_hub, G.iterate_face_arity, h1, Function.iterate_one,
+    rw [hs.size_p0l, ← hs.arity_hub, G.iterate_face_arity, (Part.drop_one_eq_nil_iff h0).mp h1, Function.iterate_one,
       facePred_face hp]
   · congr 1
     change G.face^[(zp.left.drop 1).size] x0 = G.facePred (G.face^[zp.left.size] x0)
@@ -887,6 +898,7 @@ theorem zdart_zshiftr (hs : G.Setup ahub p0l p0r x0) (zi : ZpartLoc) {zp : Zpart
     rw [hs.size_p0l, hx0]
     have e1 : (G.face : D → D)^[ahub.toNat + ahub.toNat] x0 = x0 := by
       rw [Function.iterate_add_apply, hx0, hx0]
+    have := (Part.drop_one_eq_nil_iff h0).mp h1
     have hl : zp.left.size.succ = ahub.toNat + ahub.toNat := by omega
     rw [← Function.iterate_succ_apply' (G.face : D → D), hl, e1]
   · congr 1
@@ -1743,24 +1755,32 @@ def Fitqzp (ahub : QArity) (p0l p0r : Part) : Zpart → Question → Prop
       Fitqa (zrange ahub (zstepR p0l p0r zp)) qa ∧
         Fitqzp ahub p0l p0r (zstepR p0l p0r (zstepR p0l p0r zp)) qr
 
-instance decidableFitqzp (ahub : QArity) (p0l p0r : Part) :
-    ∀ (zp : Zpart) (q : Question), Decidable (Fitqzp ahub p0l p0r zp q)
-  | _, .ask0 => isTrue trivial
-  | zp, .ask1 qa => inferInstanceAs (Decidable (Fitqa (zrange ahub zp) qa))
-  | zp, .askL _ ql =>
-      @instDecidableAnd _ _ inferInstance (decidableFitqzp ahub p0l p0r (zstepLt p0l p0r zp) ql)
-  | zp, .askR _ qr =>
-      @instDecidableAnd _ _ inferInstance (decidableFitqzp ahub p0l p0r (zstepRt p0l p0r zp) qr)
-  | zp, .askLR _ ql qr =>
-      @instDecidableAnd _ _ inferInstance
-        (@instDecidableAnd _ _ (decidableFitqzp ahub p0l p0r (zstepL p0l p0r zp) ql)
-          (decidableFitqzp ahub p0l p0r (zstepR p0l p0r zp) qr))
-  | zp, .askLL _ ql =>
-      @instDecidableAnd _ _ inferInstance
-        (decidableFitqzp ahub p0l p0r (zstepL p0l p0r (zstepL p0l p0r zp)) ql)
-  | zp, .askRR _ qr =>
-      @instDecidableAnd _ _ inferInstance
-        (decidableFitqzp ahub p0l p0r (zstepR p0l p0r (zstepR p0l p0r zp)) qr)
+/-- Test a question using Boolean short-circuiting at each visited dart. -/
+private def matchesQuestion (ahub : QArity) (p0l p0r : Part) : Zpart → Question → Bool
+  | _, .ask0 => true
+  | zp, .ask1 qa => decide (Fitqa (zrange ahub zp) qa)
+  | zp, .askL qa ql =>
+      decide (Fitqa (zrange ahub zp) qa) && matchesQuestion ahub p0l p0r (zstepLt p0l p0r zp) ql
+  | zp, .askR qa qr =>
+      decide (Fitqa (zrange ahub zp) qa) && matchesQuestion ahub p0l p0r (zstepRt p0l p0r zp) qr
+  | zp, .askLR qa ql qr =>
+      decide (Fitqa (zrange ahub zp) qa) && (matchesQuestion ahub p0l p0r (zstepL p0l p0r zp) ql &&
+        matchesQuestion ahub p0l p0r (zstepR p0l p0r zp) qr)
+  | zp, .askLL qa ql =>
+      let left := zstepL p0l p0r zp
+      decide (Fitqa (zrange ahub left) qa) && matchesQuestion ahub p0l p0r (zstepL p0l p0r left) ql
+  | zp, .askRR qa qr =>
+      let right := zstepR p0l p0r zp
+      decide (Fitqa (zrange ahub right) qa) && matchesQuestion ahub p0l p0r (zstepR p0l p0r right) qr
+
+private theorem matchesQuestion_iff (ahub : QArity) (p0l p0r : Part) (zp : Zpart) (q : Question) :
+    matchesQuestion ahub p0l p0r zp q = true ↔ Fitqzp ahub p0l p0r zp q := by
+  induction q generalizing zp <;>
+    simp_all only [matchesQuestion, Fitqzp, Bool.and_eq_true, decide_eq_true_eq, eq_self, iff_self]
+
+instance decidableFitqzp (ahub : QArity) (p0l p0r : Part) (zp : Zpart) (q : Question) :
+    Decidable (Fitqzp ahub p0l p0r zp q) :=
+  decidable_of_iff _ (matchesQuestion_iff ahub p0l p0r zp q)
 
 /-- The recursive check on every range the traversal of `q` tests. -/
 def redPopqzp (redRec : Part → Bool) (ahub : QArity) (p0l p0r : Part) :
@@ -2747,7 +2767,7 @@ theorem zshiftr_eq (p0l p0r : Part) (zi : ZpartLoc) (zp : Zpart) (h0 : zp.right 
     (h1 : zp.right.size ≠ 1) :
     zshiftr p0l p0r zi zp = ⟨zi, Part.shift zp.right zp.left, zp.right.drop 1⟩ := by
   unfold zshiftr
-  rw [ite_eq_right h0, ite_eq_right h1]
+  rw [ite_eq_right h0, ite_eq_right (h1 ∘ (Part.drop_one_eq_nil_iff h0).mp)]
 
 /-- No test at one subpart can succeed, under the standing assumptions. -/
 theorem not_redZpartStep (hs : G.Setup ahub p0l p0r x0) (hrec : G.NotRedRec redRec ahub)

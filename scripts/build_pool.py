@@ -29,14 +29,17 @@ every dependency's `.olean` is skipped.  `--clean` rebuilds everything.
 Usage, from the project root, after `lake exe cache get`:
 
     scripts/build_pool.py [--jobs N] [--memory GB] [--clean] [--dry-run]
+    scripts/build_pool.py --heartbeats results.tsv [--root FourColor.Present11]
 """
 import argparse
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 
@@ -70,6 +73,24 @@ def imports(path):
     with open(path) as fh:
         text = fh.read(200000)
     return set(re.findall(r'^import (FourColor(?:\.[A-Za-z0-9_]+)*)\s*$', text, re.M))
+
+
+@contextmanager
+def heartbeat_input(path):
+    """Bracket the module body with readings of Lean's thread-local allocation counter."""
+    with open(path, encoding='utf-8') as source:
+        content = source.read()
+    # Generated certificates may start with a comment before the contiguous imports.
+    header = re.search(r'^(?:import [^\n]+(?:\n|$))+', content, re.M)
+    if header is None:
+        raise ValueError(f'expected an import header in {path}')
+    with tempfile.TemporaryFile(mode='w+', encoding='utf-8') as measured:
+        measured.write(content[:header.end()])
+        measured.write('\nrun_cmd IO.println s!"HB_START {← IO.getNumHeartbeats}"\n')
+        measured.write(content[header.end():])
+        measured.write('\nrun_cmd IO.println s!"HB_END {← IO.getNumHeartbeats}"\n')
+        measured.seek(0)
+        yield measured
 
 
 def env_fingerprint(opts):
@@ -268,8 +289,15 @@ def main():
     ap.add_argument('--assume-mb', type=int, default=ASSUME_MB, help=f'peak assumed for an unprofiled module [{ASSUME_MB}]')
     ap.add_argument('--clean', action='store_true', help='rebuild every FourColor module')
     ap.add_argument('--dry-run', action='store_true', help='print the plan and stop')
+    ap.add_argument('--heartbeats', metavar='TSV',
+                    help='recompile the proof in isolation and record raw heartbeats for each module')
+    ap.add_argument('--root', action='append', metavar='MODULE',
+                    help='measure the dependency closure of this module (repeatable, default: FourColor)')
     ap.add_argument('--log', default='build_pool.log')
     args = ap.parse_args()
+
+    if args.root and not args.heartbeats:
+        ap.error('--root is available with --heartbeats')
 
     if args.jobs is None:
         args.jobs = max(1, min(JOBS_CAP, int((os.cpu_count() or 4) * 0.9)))
@@ -287,13 +315,17 @@ def main():
 
     warn = []
     allmods = modules()
-    alldeps = {m: {d for d in imports(p) if d in allmods} for m, p in allmods.items()}
+    alldeps = {m: imports(p) for m, p in allmods.items()}
+    if not args.heartbeats:
+        alldeps = {m: ds & allmods.keys() for m, ds in alldeps.items()}
     # only what the root module reaches: stray files in the tree are not part of the proof
-    reach, stack = set(), ['FourColor']
+    reach, stack = set(), list(args.root or ['FourColor'])
     while stack:
         m = stack.pop()
         if m in reach:
             continue
+        if m not in allmods:
+            ap.error(f'missing source for {m}; generate the certificates with scripts/gen_certificates.sh')
         reach.add(m); stack += list(alldeps[m])
     mods = {m: allmods[m] for m in reach}
     deps = {m: alldeps[m] for m in reach}
@@ -316,7 +348,7 @@ def main():
         if len(missing) > len(mods) // 2:
             warn.append('most of the build is unprofiled: this run will pack poorly, '
                         'the next one will not')
-    if stale:
+    if stale and not args.root:
         warn.append(f'{len(stale)} cost-table entries no longer name a module (dropped on rewrite)')
     for w in warn:
         print(f'warning: {w}', file=sys.stderr)
@@ -326,7 +358,7 @@ def main():
     # `--clean --dry-run` plans a full build without destroying the current one.
     envfp = env_fingerprint(LEAN_OPTS)
     ids = content_ids(mods, deps, envfp)
-    if args.clean and not args.dry_run:
+    if args.clean and not args.dry_run and not args.heartbeats:
         subprocess.run(['rm', '-rf', '.lake/build/lib/lean/FourColor', '.lake/build/lib/lean/FourColor.olean',
                         '.lake/build/lib/lean/FourColor.ilean'])
         try:
@@ -336,7 +368,7 @@ def main():
     recorded = {} if args.clean else load_fingerprints(FINGERPRINTS)
     done, running, failed = set(), {}, []
     pending = set(mods)
-    if not args.clean:
+    if not args.clean and not args.heartbeats:
         # Repeat to a fixed point, so that a module whose dependency must be
         # rebuilt is itself rebuilt.
         progress = True
@@ -349,7 +381,6 @@ def main():
             print(f'up to date: {len(done)} modules; {len(pending)} to build', flush=True)
     skipped_uptodate = set(done)
 
-    skipped_uptodate = locals().get('skipped_uptodate', set())
     work = sum(seconds(m) for m in pending)
     eta = simulate(mods, deps, done, cp, seconds, mb, args.jobs, budget_mb)
     print(f'plan: {len(pending)} modules, {work / 3600:.1f} core-hours, '
@@ -361,21 +392,43 @@ def main():
     env['LEAN_PATH'] = subprocess.run(['lake', 'env', 'printenv', 'LEAN_PATH'], capture_output=True,
                                       text=True, check=True).stdout.strip()
     root = os.getcwd()
+    libdir = '.lake/build/lib/lean'
+    if args.heartbeats:
+        libdir = os.path.abspath('.lake/heartbeat-build/lib/lean')
+        env['LEAN_PATH'] = libdir + os.pathsep + env['LEAN_PATH']
 
     def run(name, path):
-        out = os.path.join('.lake/build/lib/lean', name.replace('.', '/'))
+        out = os.path.join(libdir, name.replace('.', '/'))
         os.makedirs(os.path.dirname(out), exist_ok=True)
         cmd = ['lean', '-R', root] + LEAN_OPTS + ['-o', out + '.olean', '-i', out + '.ilean', path]
+        if args.heartbeats:
+            cmd[1:1] = ['-j1', '-DElab.async=false', '--stdin']
         t0 = time.time()
-        p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        text = p.stdout.read()
-        _, status, ru = os.wait4(p.pid, 0)
+        with heartbeat_input(path) if args.heartbeats else nullcontext() as source:
+            p = subprocess.Popen(cmd, env=env, stdin=source, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True)
+            text = p.stdout.read()
+            _, status, ru = os.wait4(p.pid, 0)
         dt = time.time() - t0
         rc = os.waitstatus_to_exitcode(status)
         err = [l for l in text.splitlines() if 'error' in l.lower()]
-        return name, dt, ru.ru_maxrss, rc, err[:3]
+        beats = 0
+        if args.heartbeats and rc == 0:
+            start = re.findall(r'^HB_START (\d+)$', text, re.M)
+            end = re.findall(r'^HB_END (\d+)$', text, re.M)
+            if len(start) == len(end) == 1 and int(end[0]) >= int(start[0]):
+                beats = int(end[0]) - int(start[0])
+            else:
+                rc, err = 1, ['incomplete heartbeat readings']
+        return name, dt, ru.ru_maxrss, rc, err[:3], beats
 
     measured, over = {}, []
+    total_heartbeats = 0
+    report = None
+    if args.heartbeats:
+        os.makedirs(os.path.dirname(os.path.abspath(args.heartbeats)), exist_ok=True)
+        report = open(args.heartbeats, 'w', buffering=1)
+        report.write('module\traw_heartbeats\n')
     running_mb = 0.0
     log = open(args.log, 'a')
     log.write(f'--- {time.strftime("%Y-%m-%d %H:%M:%S")} jobs {args.jobs} memory {args.memory:.0f}GB skipped-uptodate {len(skipped_uptodate)}\n')
@@ -394,10 +447,13 @@ def main():
             for fut in fin:
                 m = running.pop(fut)
                 running_mb -= mb(m)
-                name, dt, peak, rc, err = fut.result()
-                done.add(name)
+                name, dt, peak, rc, err, beats = fut.result()
                 peak_mb = peak // 1024
                 if rc == 0:
+                    done.add(name)
+                    if report:
+                        report.write(f'{name}\t{beats}\n')
+                        total_heartbeats += beats
                     measured[name] = (dt, peak_mb)
                     recorded[name] = ids.get(name)
                     if peak_mb > mb(name) * DRIFT:
@@ -407,11 +463,18 @@ def main():
                 if rc != 0:
                     failed.append(name)
     wall = time.time() - t_start
-    save_profile(args.save_profile, prof, measured)
-    save_fingerprints(FINGERPRINTS, recorded)
+    if report:
+        report.close()
+        if not failed and not pending:
+            print(f'{len(measured)} modules: {total_heartbeats} raw heartbeats '
+                  f'({total_heartbeats // 1000}.{total_heartbeats % 1000:03d} Lean heartbeats)', flush=True)
+    else:
+        save_profile(args.save_profile, prof, measured)
+        save_fingerprints(FINGERPRINTS, recorded)
     if over:
+        note = '' if args.heartbeats else ' (table updated)'
         print(f'warning: {len(over)} modules exceeded their predicted peak by over '
-              f'{int((DRIFT - 1) * 100)}% (table updated)', file=sys.stderr)
+              f'{int((DRIFT - 1) * 100)}%{note}', file=sys.stderr)
     # `compiled` is what this run actually put through the kernel; conflating it
     # with modules skipped as up to date is how a log comes to claim more than
     # the run did.

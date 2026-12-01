@@ -48,6 +48,12 @@ jobs:
           echo "$dist/bin" >> "$GITHUB_PATH"
           "$dist/bin/lean" --version
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the certificate generator dependency
+        run: python -m pip install numpy==2.3.5
+
       - name: Prepare dependencies and certificates
         run: |
           mapfile -t imports < <(git grep -h '^import Mathlib\.' -- '*.lean' | awk '{print $2}' | sort -u)
